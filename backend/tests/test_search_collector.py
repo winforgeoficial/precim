@@ -30,7 +30,7 @@ async def test_avisa_uma_vez_e_so_de_novo_com_queda_real(session, monkeypatch):
 
     prices = iter([500, 499, 450])
 
-    async def fake_search(query):
+    async def fake_search(query, require_ssd=True):
         return [_hit(next(prices))]
 
     monkeypatch.setattr(search_collector, "send_telegram", fake_send)
@@ -48,7 +48,7 @@ async def test_avisa_uma_vez_e_so_de_novo_com_queda_real(session, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_ignora_capacidade_menor(session, monkeypatch):
-    async def fake_search(query):
+    async def fake_search(query, require_ssd=True):
         return [Hit(name="SSD 240GB", price=100, merchant="L", url="u", capacity_gb=240)]
 
     monkeypatch.setattr(search_collector.buscape, "search", fake_search)
@@ -63,7 +63,7 @@ async def test_varias_buscas_juntam_e_removem_repetidos(session, monkeypatch):
     monkeypatch.setattr(search_collector, "QUERY_PAUSE_SECONDS", (0, 0))
     chamadas = []
 
-    async def fake_search(query):
+    async def fake_search(query, require_ssd=True):
         chamadas.append(query)
         if query == "b":
             raise RuntimeError("fora do ar")
@@ -79,7 +79,7 @@ async def test_varias_buscas_juntam_e_removem_repetidos(session, monkeypatch):
 async def test_todas_as_buscas_falham_retorna_none(monkeypatch):
     monkeypatch.setattr(search_collector, "QUERY_PAUSE_SECONDS", (0, 0))
 
-    async def fake_search(query):
+    async def fake_search(query, require_ssd=True):
         raise RuntimeError("x")
 
     monkeypatch.setattr(search_collector.buscape, "search", fake_search)

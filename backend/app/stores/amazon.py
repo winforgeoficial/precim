@@ -45,7 +45,7 @@ def parse_price(text: str | None) -> float | None:
     return float(m.group(1).replace(".", "") + "." + m.group(2)) if m else None
 
 
-def parse_search_html(html: str) -> list[Hit]:
+def parse_search_html(html: str, require_ssd: bool = True) -> list[Hit]:
     if is_blocked(html):
         raise Blocked("Amazon pediu verificação")
     hits: dict[str, Hit] = {}
@@ -57,9 +57,11 @@ def parse_search_html(html: str) -> list[Hit]:
             continue  # repetido (patrocinado + orgânico), sem título ou sem preço
         title = title_node.text(strip=True)
         price = parse_price(price_node.text())
-        capacity = parse_capacity_gb(title)
-        if (price is None or capacity is None or "ssd" not in title.lower()
-                or _NOT_A_DRIVE.search(title)):
+        capacity = parse_capacity_gb(title) if require_ssd else None
+        if price is None:
+            continue
+        if require_ssd and (capacity is None or "ssd" not in title.lower()
+                            or _NOT_A_DRIVE.search(title)):
             continue
         list_node = node.css_first(".a-price.a-text-price .a-offscreen")
         list_price = parse_price(list_node.text()) if list_node else None
@@ -77,7 +79,7 @@ def blocked_now() -> bool:
     return _blocked_until is not None and datetime.now(timezone.utc) < _blocked_until
 
 
-async def search(queries: list[str]) -> list[Hit]:
+async def search(queries: list[str], require_ssd: bool = True) -> list[Hit]:
     """Uma página por busca, em sequência, com pausas. Vazio se bloqueado."""
     global _blocked_until
     if blocked_now():
@@ -92,7 +94,7 @@ async def search(queries: list[str]) -> list[Hit]:
     merged: dict[str, Hit] = {}
     for pg in pages:
         try:
-            for hit in parse_search_html(pg.html):
+            for hit in parse_search_html(pg.html, require_ssd):
                 merged.setdefault(hit.url, hit)
         except Blocked:  # defesa extra; render_pages já filtra
             break

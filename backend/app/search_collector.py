@@ -19,7 +19,7 @@ from app.aggregators import buscape
 from app.alerts import price_per_gb, should_alert
 from app.core.config import settings
 from app.db.models import HuntOffer, SearchWatch, SeenOffer
-from app.matching import matches_terms
+from app.matching import is_main_product, is_ssd_query, matches_terms
 from app.notify.telegram import brl, send_telegram
 from app.pricing import is_suspect, reference_ppg
 from app.stores import aliexpress, amazon, kabum_catalog
@@ -62,7 +62,7 @@ def split_queries(query: str) -> list[str]:
     return [q.strip() for q in query.split("|") if q.strip()]
 
 
-async def _collect(query: str) -> list[buscape.Hit] | None:
+async def _collect(query: str, require_ssd: bool = True) -> list[buscape.Hit] | None:
     """Roda cada consulta ("a | b | c"), junta e remove repetidos. None se todas falharem."""
     merged: dict[tuple[str, float], buscape.Hit] = {}
     ok = False
@@ -70,7 +70,7 @@ async def _collect(query: str) -> list[buscape.Hit] | None:
         if i:
             await asyncio.sleep(random.uniform(*QUERY_PAUSE_SECONDS))
         try:
-            for hit in await buscape.search(q):
+            for hit in await buscape.search(q, require_ssd):
                 merged.setdefault((hit.key, hit.price), hit)
             ok = True
         except Exception:
@@ -105,6 +105,7 @@ async def _store_and_alert(session: Session, watch: SearchWatch, source: str,
     ])
 
     sent = 0
+    capacity_free = not is_ssd_query(split_queries(watch.query))
     # melhores R$/GB primeiro: se houver limite, vão ao grupo as mais interessantes
     for hit in sorted(hits, key=lambda h: (price_per_gb(h.price, h.capacity_gb) is None,
                                            price_per_gb(h.price, h.capacity_gb) or 0)):
@@ -116,6 +117,11 @@ async def _store_and_alert(session: Session, watch: SearchWatch, source: str,
         if watch.min_capacity_gb and (hit.capacity_gb or 0) < watch.min_capacity_gb:
             continue
         if hit.in_stock is False:  # sem estoque confirmado: lista, mas não avisa
+            continue
+        # fora de SSD não há R$/GB para desconfiar: preço menos da metade da meta é quase
+        # sempre peça avulsa ou anúncio errado, então não vai ao grupo (segue no painel)
+        if (watch.target_price and capacity_free and hit.price < float(watch.target_price) * 0.5):
+            log.info("preço muito abaixo da meta não avisado: %s R$%.2f", hit.name[:60], hit.price)
             continue
         # preço aproximado bem abaixo das lojas conferidas = quase sempre capacidade/produto falso
         if hit.approximate and is_suspect(price_per_gb(hit.price, hit.capacity_gb), reference):
@@ -154,14 +160,16 @@ async def _store_and_alert(session: Session, watch: SearchWatch, source: str,
 
 async def scan_search(session: Session, watch: SearchWatch) -> int:
     """Fonte 1: agregador (Buscapé/Zoom). Ofertas ficam marcadas como não verificadas."""
-    hits = await _collect(watch.query)
+    ssd = is_ssd_query(split_queries(watch.query))
+    hits = await _collect(watch.query, ssd)
     await health.record(session, "buscape", hits is not None,
                         None if hits is not None else "todas as consultas falharam")
     if hits is None:
         return 0
     hits = [
         h for h in hits
-        if not watch.min_capacity_gb or (h.capacity_gb or 0) >= watch.min_capacity_gb
+        if (not watch.min_capacity_gb or (h.capacity_gb or 0) >= watch.min_capacity_gb)
+        and (ssd or (matches_terms(h.name, split_queries(watch.query)) and is_main_product(h.name)))
     ]
     return await _store_and_alert(session, watch, "buscape", hits)
 
@@ -175,8 +183,18 @@ def _direct_is_due(session: Session, watch: SearchWatch, source: str = "kabum") 
     return datetime.now(timezone.utc) - last >= DIRECT_INTERVAL - DUE_SLACK
 
 
+def _drop_source(session: Session, watch: SearchWatch, source: str) -> None:
+    """Fonte que não atende esta caça: tira o que ela deixou de varreduras anteriores."""
+    session.execute(delete(HuntOffer).where(
+        HuntOffer.watch_id == watch.id, HuntOffer.source == source))
+    session.commit()
+
+
 async def scan_direct_kabum(session: Session, watch: SearchWatch, force: bool = False) -> int:
     """Fonte 2: confere os SSDs da Kabum direto na loja (a cada 3 h, ou com force)."""
+    if not is_ssd_query(split_queries(watch.query)):  # o catálogo lido é só de SSD
+        _drop_source(session, watch, "kabum")
+        return 0
     if not force and not _direct_is_due(session, watch):
         return 0
     try:
@@ -204,13 +222,17 @@ async def scan_direct_kabum(session: Session, watch: SearchWatch, force: bool = 
 async def _scan_browser_source(session: Session, watch: SearchWatch, source: str, module,
                                enabled: bool, force: bool) -> int:
     """Fontes lidas por navegador (Amazon, AliExpress): a cada 3 h, ou com force."""
+    queries = split_queries(watch.query)
+    ssd = is_ssd_query(queries)
+    if not ssd and source != "amazon":  # AliExpress: preço aproximado e produto não confiável
+        _drop_source(session, watch, source)
+        return 0
     if not enabled or module.blocked_now():
         return 0
     if not force and not _direct_is_due(session, watch, source):
         return 0
-    queries = split_queries(watch.query)
     try:
-        hits = await module.search(queries)
+        hits = await (module.search(queries) if ssd else module.search(queries, require_ssd=False))
     except Exception as exc:
         log.exception("coleta de %s falhou", source)
         await health.record(session, source, False, f"erro: {type(exc).__name__}")
@@ -221,7 +243,7 @@ async def _scan_browser_source(session: Session, watch: SearchWatch, source: str
                         None if hits else "a busca não devolveu nenhum resultado")
     hits = [h for h in hits
             if (not watch.min_capacity_gb or (h.capacity_gb or 0) >= watch.min_capacity_gb)
-            and matches_terms(h.name, queries)]
+            and matches_terms(h.name, queries) and (ssd or is_main_product(h.name))]
     if not hits:  # bloqueio ou nada relevante: não apaga o que já havia
         return 0
     return await _store_and_alert(session, watch, source, hits)

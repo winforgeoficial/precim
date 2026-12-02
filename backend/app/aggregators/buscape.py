@@ -64,7 +64,7 @@ def parse_capacity_gb(name: str) -> int | None:
     return max(caps) if caps else None
 
 
-def parse_search_html(html: str, host: str = HOSTS[0]) -> list[Hit]:
+def parse_search_html(html: str, host: str = HOSTS[0], require_ssd: bool = True) -> list[Hit]:
     m = _NEXT.search(html)
     if not m:
         raise ParseError("__NEXT_DATA__ ausente (layout mudou ou bloqueio)")
@@ -76,7 +76,7 @@ def parse_search_html(html: str, host: str = HOSTS[0]) -> list[Hit]:
     hits: list[Hit] = []
     for item in raw:
         name, price = item.get("name"), item.get("price")
-        if not name or not price or "ssd" not in name.lower():
+        if not name or not price or (require_ssd and "ssd" not in name.lower()):
             continue
         merchant = item.get("merchantName")
         if not merchant:
@@ -88,13 +88,13 @@ def parse_search_html(html: str, host: str = HOSTS[0]) -> list[Hit]:
             price=float(price),
             merchant=merchant,
             url=host + (item.get("url") or ""),
-            capacity_gb=parse_capacity_gb(name),
+            capacity_gb=parse_capacity_gb(name) if require_ssd else None,
             lowering_pct=float(item.get("loweringPercentage") or 0),
         ))
     return hits
 
 
-async def search(query: str) -> list[Hit]:
+async def search(query: str, require_ssd: bool = True) -> list[Hit]:
     """Tenta o Buscapé; se falhar, usa o Zoom."""
     last_exc: Exception | None = None
     for host in HOSTS:
@@ -104,7 +104,7 @@ async def search(query: str) -> list[Hit]:
             ) as client:
                 resp = await client.get(f"{host}/search?q={quote_plus(query)}")
                 resp.raise_for_status()
-            return parse_search_html(resp.text, host)
+            return parse_search_html(resp.text, host, require_ssd)
         except (httpx.HTTPError, ParseError) as exc:
             last_exc = exc
     raise RuntimeError(f"Buscapé e Zoom falharam: {last_exc!r}")

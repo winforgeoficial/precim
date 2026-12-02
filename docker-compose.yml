@@ -9,7 +9,7 @@ services:
       - precim-data:/data
       # cópias do banco também fora do volume do Docker (sobrevive a `docker compose down -v`)
       - ${PRECIM_BACKUP_HOST_DIR:-./backups}:/data/backups
-    restart: unless-stopped
+    restart: "no"
 
 volumes:
   precim-data:
